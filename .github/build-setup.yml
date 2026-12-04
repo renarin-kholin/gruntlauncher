@@ -1,0 +1,5 @@
+# Extra steps dist runs before each build in release.yml (see
+# github-build-setup in dist-workspace.toml).
+- name: Install fontconfig headers (manylinux container)
+  if: ${{ matrix.container }}
+  run: dnf install --assumeyes fontconfig-devel

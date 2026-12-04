@@ -28,8 +28,12 @@ jobs:
             target: x86_64-pc-windows-msvc
             exe: gruntlauncher.exe
             icon: assets/icons/logo.ico
-          - os: ubuntu-latest
+          # Built with cargo-zigbuild against glibc 2.28 (see the build step),
+          # so the runner's own glibc does not decide which distros the
+          # AppImage runs on.
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+            glibc: "2.28"
             exe: gruntlauncher
             icon: assets/icons/logo.png
           # Intel build is cross-compiled on the arm64 runner. The channel is
@@ -58,14 +62,29 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: Install mold (Linux)
+      - name: Install build dependencies (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y mold clang pkg-config libfontconfig1-dev
+        run: |
+          sudo apt-get update && sudo apt-get install -y pkg-config libfontconfig1-dev
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install ziglang==0.17.1 cargo-zigbuild==0.24.1
+          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
 
       # Explicit --target keeps the output path deterministic
-      # (target/<triple>/release) regardless of any local cargo config.
+      # (target/<triple>/release) regardless of any local cargo config. On
+      # Linux, zigbuild's "<triple>.<glibc>" target links against that glibc
+      # version and still writes to target/<triple>/release.
       - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }}
+        run: |
+          if [ -n "${{ matrix.glibc }}" ]; then
+            cargo zigbuild --release --target "${{ matrix.target }}.${{ matrix.glibc }}"
+          else
+            cargo build --release --target ${{ matrix.target }}
+          fi
+
+      - name: Check Linux compatibility
+        if: runner.os == 'Linux'
+        run: scripts/check-linux-compat.sh "target/${{ matrix.target }}/release/${{ matrix.exe }}" "${{ matrix.glibc }}"
 
       - name: Stage pack directory
         run: |

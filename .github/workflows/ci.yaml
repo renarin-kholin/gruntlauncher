@@ -16,6 +16,21 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all -- --check
 
+  no-openssl:
+    # On Linux, OpenSSL is linked from the system, and OpenSSL 3 is missing
+    # on many still-supported distributions. TLS must go through rustls.
+    name: no OpenSSL dependency
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          deps=$(cargo tree --workspace --target all --edges normal,build --prefix none --format '{p}')
+          if grep -E '^(openssl-sys|native-tls) ' <<< "$deps"; then
+            echo "::error::OpenSSL is in the dependency tree; see cargo tree -i openssl-sys --target all"
+            exit 1
+          fi
+
   clippy:
     name: clippy (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

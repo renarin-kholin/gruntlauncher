@@ -32,7 +32,9 @@ image = "0.25.6"
 lru = "0.18.0"
 md5 = "0.8.1"
 open = "5.4.0"
-reqwest = { version = "0.13.4", features = ["json", "stream", "query"] }
+# rustls rather than the default native-tls: on Linux, native-tls links the
+# system OpenSSL 3, which older distributions do not ship.
+reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "charset", "http2", "system-proxy", "json", "form", "stream", "query"] }
 rfd = "0.17.2"
 semver = "1.0.28"
 serde = "1.0.228"
