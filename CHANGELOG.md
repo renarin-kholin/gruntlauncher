@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.8](https://github.com/renarin-kholin/gruntlauncher/compare/v0.2.7...v0.2.8) (2026-12-04)
+
+
+### Bug Fixes
+
+* support older linux distributions ([#59](https://github.com/renarin-kholin/gruntlauncher/issues/59)) ([35f33ea](https://github.com/renarin-kholin/gruntlauncher/commit/35f33eadfdf795c233ad674852a598172d20feae))
+
 ## [0.2.7](https://github.com/renarin-kholin/gruntlauncher/compare/v0.2.6...v0.2.7) (2026-11-14)
 
 
