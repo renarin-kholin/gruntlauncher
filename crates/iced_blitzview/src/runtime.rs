@@ -1,7 +1,7 @@
 //! A private tokio runtime that drives all network I/O.
 //!
-//! Blitz's network provider (`blitz_net::Provider`) spawns its fetches with
-//! `tokio::spawn`, which requires an ambient tokio runtime. Relying on the
+//! Resource fetches (see `providers::Fetcher`) and `fetch_html` run on
+//! tokio, which requires a runtime to spawn onto. Relying on the
 //! host application's executor would force every `iced_blitzview` user to
 //! enable iced's `tokio` feature *and* would break whenever a `Content` is
 //! created outside an async context (e.g. in the application's `new`).

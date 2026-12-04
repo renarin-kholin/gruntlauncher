@@ -17,7 +17,6 @@ blitz-traits = "=0.3.0-alpha.4"
 blitz-dom = "=0.3.0-alpha.4"
 blitz-html = "=0.3.0-alpha.4"
 blitz-paint = "=0.3.0-alpha.4"
-blitz-net = "=0.3.0-alpha.4"
 
 # CPU rasterization of the painted scene. The GPU (wgpu) vello backend is not
 # usable here: iced 0.14 is on wgpu 27 while vello 0.9 requires wgpu 29, so the
@@ -32,9 +31,13 @@ cursor-icon = "1"
 kurbo = "0.13"
 peniko = "0.6"
 
-tokio = { version = "1", features = ["rt-multi-thread"] }
-reqwest = { version = "0.13", default-features = false, features = ["native-tls", "charset"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+# rustls rather than native-tls: on Linux, native-tls links the system
+# OpenSSL 3, which older distributions do not ship.
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "charset"] }
 url = "2"
+data-url = "0.3"
+tracing = "0.1"
 
 [[example]]
 name = "browser"
