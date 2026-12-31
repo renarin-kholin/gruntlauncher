@@ -111,6 +111,15 @@ struct LaunchTarget {
     working_directory: PathBuf,
 }
 
+pub(in crate::services) async fn has_launch_target(installation: &Path) -> bool {
+    let Ok(target) = resolve_launch_target(installation).await else {
+        return false;
+    };
+    tokio::fs::metadata(target.executable)
+        .await
+        .is_ok_and(|metadata| metadata.is_file())
+}
+
 async fn resolve_launch_target(installation: &Path) -> Result<LaunchTarget> {
     let installation = tokio::fs::canonicalize(installation).await?;
     #[cfg(target_os = "linux")]

@@ -5,7 +5,9 @@ use gruntlauncher::{
         account::{Account, AccountStatus},
         version::GameVersion,
     },
-    services::instance::{InstancesError, launch_instance, patch_client_settings},
+    services::instance::{
+        InstancesError, install_instance_version, launch_instance, patch_client_settings,
+    },
 };
 
 mod support;
@@ -137,6 +139,37 @@ async fn nonzero_exit_is_reported_with_a_diagnostic_log() {
         std::fs::read_to_string(log_path).unwrap(),
         "runtime failed\n"
     );
+}
+
+#[tokio::test]
+async fn a_saved_download_reference_launches_using_the_existing_installation() {
+    let mut fixture = Installation::new(Some(TestGame::Diagnostics));
+    let installations = fixture.root.join("installations");
+    let installed_version = installations.join("1.22.8");
+    std::fs::create_dir(&installations).unwrap();
+    std::fs::rename(fixture.root.join("game directory"), &installed_version).unwrap();
+    fixture.instance.version = GameVersion::remote(
+        semver::Version::new(1, 22, 8),
+        "game.tar.gz".into(),
+        "https://example.invalid/game.tar.gz".into(),
+        "test-checksum".into(),
+    );
+
+    let instance = fixture.instance.clone();
+    let prepared = sipper::sipper(async |mut progress| {
+        install_instance_version(instance, installations, &mut progress).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        prepared.version,
+        fixture.instance.version.to_local(&installed_version)
+    );
+
+    launch_instance(prepared, fixture.instances(), None)
+        .await
+        .unwrap();
+    assert!(fixture.log().is_file());
 }
 
 #[tokio::test]

@@ -8,6 +8,7 @@ use iced::{
         scrollable, space, text, text_input,
     },
 };
+use sipper::sipper;
 use tracing::{error, info};
 
 use crate::{
@@ -15,12 +16,14 @@ use crate::{
     core::{
         account::{AccountStatus, AccountStore},
         instance::{GruntInstance, InstanceId},
+        version::GameVersionSource,
     },
     services::{
         account::{
             AccountsError, LoginStatus, save_account, save_accounts, send_login, validate_session,
         },
         instance::{self, InstancesError, delete_instance},
+        version::InstallStatus,
     },
     ui::{
         GruntAction::{self},
@@ -31,6 +34,7 @@ use crate::{
         widget::{
             account::{self, LoginRequest},
             overlay::overlay_container,
+            version_install,
         },
     },
 };
@@ -52,6 +56,7 @@ pub struct Screen {
     selected_instance: Option<InstanceId>,
     icon_handles: Vec<Handle>,
     launch_error: Option<String>,
+    launch_install: Option<(semver::Version, InstallStatus)>,
 
     //Login form state
     show_login: bool,
@@ -65,6 +70,8 @@ pub struct Screen {
 pub enum Message {
     SelectInstance(InstanceId),
     LaunchInstance,
+    LaunchInstallProgress(InstallStatus),
+    LaunchPrepared(Result<GruntInstance, InstancesError>),
     InstanceLaunched(Result<(), InstancesError>),
     AddInstance,
     DeleteInstance,
@@ -113,6 +120,7 @@ impl Screen {
             selected_instance: None,
             icon_handles: vec![Handle::from_bytes(GRUNT_ICON)],
             launch_error: None,
+            launch_install: None,
 
             //Login Fields
             show_login: false,
@@ -331,7 +339,12 @@ impl Screen {
         ]
         .height(Length::Fill)
         .width(Length::Fill);
-        let (panel_children, panel_title) = if let Some(username) = &self.pending_remove {
+        let (panel_children, panel_title) = if let Some((version, status)) = &self.launch_install {
+            (
+                Some(version_install::view(status)),
+                Some(format!("Preparing game version {version}")),
+            )
+        } else if let Some(username) = &self.pending_remove {
             (
                 Some(self.view_remove_confirm(username)),
                 Some("Remove account".to_string()),
@@ -343,6 +356,20 @@ impl Screen {
         };
         overlay_container(base.into(), panel_children, panel_title, None, false)
     }
+    fn start_game(instance: GruntInstance, state: &GruntState) -> ScreenOutput<Message> {
+        let account = state.selected_account.as_ref().and_then(|username| {
+            state
+                .accounts
+                .iter()
+                .find(|a| a.username == *username)
+                .cloned()
+        });
+        ScreenOutput::task(Task::perform(
+            instance::launch_instance(instance, state.config.instances_folder.clone(), account),
+            Message::InstanceLaunched,
+        ))
+    }
+
     pub fn update(&mut self, message: Message, state: &mut GruntState) -> ScreenOutput<Message> {
         use GruntAction::*;
         use Message::*;
@@ -355,24 +382,51 @@ impl Screen {
                 self.launch_error = None;
             }
             LaunchInstance => {
+                if self.launch_install.is_some() {
+                    return ScreenOutput::none();
+                }
                 self.launch_error = None;
-                if let Some(selected_instance) = self.selected_instance {
-                    let instance = state
-                        .instances
-                        .iter()
-                        .find(|i| i.id == selected_instance)
-                        .expect("Could not select instance");
+                let Some(selected) = state
+                    .instances
+                    .iter()
+                    .find(|i| Some(i.id) == self.selected_instance)
+                else {
+                    return ScreenOutput::none();
+                };
+                if matches!(selected.version.source, GameVersionSource::Local(_)) {
+                    return Self::start_game(selected.clone(), state);
+                }
 
-                    return ScreenOutput::task(Task::perform(
-                        instance::launch_instance(
-                            instance.clone(),
-                            state.config.instances_folder.clone(),
-                            state.selected_account.as_ref().and_then(|s| {
-                                state.accounts.iter().find(|a| a.username == *s).cloned()
-                            }),
-                        ),
-                        InstanceLaunched,
-                    ));
+                self.launch_install =
+                    Some((selected.version.version.clone(), InstallStatus::NotStarted));
+                let selected = selected.clone();
+                let installations_path = state.config.installations_folder.clone();
+                return ScreenOutput::task(Task::sip(
+                    sipper(async move |mut progress| {
+                        instance::install_instance_version(
+                            selected,
+                            installations_path,
+                            &mut progress,
+                        )
+                        .await
+                    }),
+                    LaunchInstallProgress,
+                    LaunchPrepared,
+                ));
+            }
+            LaunchInstallProgress(status) => {
+                if let Some((_, current)) = &mut self.launch_install {
+                    *current = status;
+                }
+            }
+            LaunchPrepared(result) => {
+                self.launch_install = None;
+                match result {
+                    Ok(prepared) => return Self::start_game(prepared, state),
+                    Err(error) => {
+                        error!(%error, "Failed to prepare instance for launch");
+                        self.launch_error = Some(error.to_string());
+                    }
                 }
             }
             InstanceLaunched(result) => {

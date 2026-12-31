@@ -1,15 +1,17 @@
 use crate::assets::GRUNT_ICON;
+use crate::core::config::Config;
 use crate::core::game_mod::{GameMod, ModSource};
 use crate::core::instance::GruntInstance;
-use crate::core::version::{GameVersion, VersionCatalog};
+use crate::core::version::{GameVersion, GameVersionSource, VersionCatalog};
 use crate::services::game_mod::{ModDetail, ModDownloadProgress, ModsError, Release, download_mod};
 use crate::services::image::{ImagesError, save_image};
-use crate::services::instance::{InstancesError, save_instance};
-use crate::services::version::{VersionsError, load_versions};
+use crate::services::instance::{InstancesError, install_instance_version, save_instance};
+use crate::services::version::{InstallStatus, VersionsError, load_versions};
 use crate::ui::component::mod_browser::{self, ModBrowser, Mode};
 use crate::ui::views::ScreenOutput;
 use crate::ui::widget::overlay::overlay_container;
 use crate::ui::widget::table::{self, TableColumn};
+use crate::ui::widget::version_install;
 use crate::ui::{GruntAction, GruntState};
 use futures::stream::{self, StreamExt};
 use iced::alignment::{Horizontal, Vertical};
@@ -42,7 +44,8 @@ pub enum Message {
     ModBrowserMessage(mod_browser::Message),
 
     VersionsLoaded(Result<Vec<GameVersion>, VersionsError>),
-    SaveProgress((i64, ModDownloadProgress)),
+    SaveModProgress((i64, ModDownloadProgress)),
+    SaveVersionProgress(InstallStatus),
     InstanceSaved(Result<(Tab, GruntInstance), EditError>),
 }
 
@@ -63,7 +66,9 @@ pub enum Tab {
 pub struct Screen {
     selected_tab: Tab,
     instance: GruntInstance,
-    installing: bool,
+    saving: bool,
+    save_error: Option<EditError>,
+    game_install_status: Option<InstallStatus>,
     version_columns: Vec<TableColumn>,
     version_rows: Vec<Vec<String>>,
     icon_handle: image::Handle,
@@ -84,7 +89,9 @@ impl Screen {
         let mut screen = Self {
             selected_tab: Tab::General,
             instance,
-            installing: false,
+            saving: false,
+            save_error: None,
+            game_install_status: None,
             version_columns: vec![
                 TableColumn::new("Version", 150.0).min_width(80.0),
                 TableColumn::new("Type", 300.0).min_width(80.0),
@@ -112,6 +119,9 @@ impl Screen {
             }
         };
         (screen, task)
+    }
+    pub fn is_saving(&self) -> bool {
+        self.saving
     }
     fn original<'a>(&self, state: &'a GruntState) -> Option<&'a GruntInstance> {
         state.instances.iter().find(|i| i.id == self.instance.id)
@@ -304,11 +314,10 @@ impl Screen {
                 right(
                     row![
                         button("Discard Changes").on_press_maybe(
-                            (self.mods_changed(state) && !self.installing)
-                                .then_some(DiscardChanges)
+                            (self.mods_changed(state) && !self.saving).then_some(DiscardChanges)
                         ),
                         button("Save").on_press_maybe(
-                            (self.mods_changed(state) && !self.installing).then_some(SaveChanges)
+                            (self.mods_changed(state) && !self.saving).then_some(SaveChanges)
                         )
                     ]
                     .spacing(10.0)
@@ -438,11 +447,24 @@ impl Screen {
         ]
         .height(Length::Fill)
         .width(Length::Fill);
-        let (children, title) = if self.installing {
+        let mut base = column![base];
+        if let Some(error) = &self.save_error {
+            base = base.push(container(text(error.to_string()).style(text::danger)).padding(10));
+        }
+        let (children, title) = if let Some(status) = &self.game_install_status {
             (
-                Some(self.view_save_progress()),
-                Some("Saving instance".to_string()),
+                Some(version_install::view(status)),
+                Some(format!(
+                    "Saving game version {}",
+                    self.instance.version.version
+                )),
             )
+        } else if self.saving {
+            let progress = match self.selected_tab {
+                Tab::Mods if !self.pending_picks.is_empty() => self.view_save_progress(),
+                _ => container(text("Saving changes…")).padding(20).into(),
+            };
+            (Some(progress), Some("Saving instance".to_string()))
         } else if self.show_mod_browser {
             use mod_browser::Mode::*;
             match self.mod_browser.mode {
@@ -462,14 +484,23 @@ impl Screen {
             base.into(),
             children,
             title,
-            (!self.installing).then_some(CloseModBrowser),
+            (!self.saving).then_some(CloseModBrowser),
             false,
         )
     }
     pub fn update(&mut self, message: Message, state: &mut GruntState) -> ScreenOutput<Message> {
         use Message::*;
+        if self.saving
+            && !matches!(
+                message,
+                SaveModProgress(_) | SaveVersionProgress(_) | InstanceSaved(_) | VersionsLoaded(_)
+            )
+        {
+            return ScreenOutput::none();
+        }
         match message {
             Navigate(tab) => {
+                self.save_error = None;
                 self.selected_tab = tab.clone();
                 if matches!(tab, Tab::Mods) {
                     return self.fetch_current_page_images(state);
@@ -496,62 +527,69 @@ impl Screen {
                     }
                 });
             }
-            DiscardChanges => match self.selected_tab {
-                Tab::General => self.reset_general(state),
-                Tab::Mods => self.reset_mods(state),
-            },
-            SaveChanges => {
-                if self.installing {
-                    return ScreenOutput::none();
+            DiscardChanges => {
+                self.save_error = None;
+                match self.selected_tab {
+                    Tab::General => self.reset_general(state),
+                    Tab::Mods => self.reset_mods(state),
                 }
+            }
+            SaveChanges => {
                 let Some(original) = self.original(state) else {
                     return ScreenOutput::none();
                 };
                 let mut merged = original.clone();
-                let tab = self.selected_tab.clone();
-                let original_mods = original.mods.clone();
-                let pending = match tab {
+                self.saving = true;
+                self.save_error = None;
+                let task = match self.selected_tab {
                     Tab::General => {
+                        let version_changed = merged.version != self.instance.version;
                         merged.name = self.instance.name.clone();
                         merged.version = self.instance.version.clone();
-                        vec![]
+                        self.game_install_status = (version_changed
+                            && matches!(merged.version.source, GameVersionSource::Remote(_)))
+                        .then_some(InstallStatus::NotStarted);
+                        Task::sip(
+                            Self::save_general(merged, version_changed, state.config.clone()),
+                            SaveVersionProgress,
+                            InstanceSaved,
+                        )
                     }
                     Tab::Mods => {
+                        let original_mods = merged.mods;
                         merged.mods = self.instance.mods.clone();
-                        self.pending_picks.clone()
+                        self.mod_download_progress.clear();
+                        Task::sip(
+                            Self::save_mods(
+                                merged,
+                                original_mods,
+                                self.pending_picks.clone(),
+                                state.config.instances_folder.clone(),
+                            ),
+                            SaveModProgress,
+                            InstanceSaved,
+                        )
                     }
                 };
-                self.installing = !pending.is_empty();
-                self.mod_download_progress.clear();
-                let instance_dir = state
-                    .config
-                    .instances_folder
-                    .join(self.instance.id.to_string());
-                let instances_folder = state.config.instances_folder.clone();
-                return ScreenOutput::task(Task::sip(
-                    Self::save_changes(
-                        tab,
-                        merged,
-                        original_mods,
-                        pending,
-                        instance_dir,
-                        instances_folder,
-                    ),
-                    SaveProgress,
-                    InstanceSaved,
-                ));
+                return ScreenOutput::task(task);
             }
-            SaveProgress((modid, modprogress)) => {
+            SaveVersionProgress(status) => {
+                self.game_install_status = Some(status);
+            }
+            SaveModProgress((modid, modprogress)) => {
                 self.mod_download_progress
                     .entry(modid)
                     .and_modify(|m| *m = modprogress.clone())
                     .or_insert(modprogress);
             }
             InstanceSaved(result) => {
-                self.installing = false;
+                self.saving = false;
+                self.game_install_status = None;
                 match result {
                     Ok((tab, saved)) => {
-                        if tab == Tab::Mods {
+                        if tab == Tab::General {
+                            self.instance.version = saved.version.clone();
+                        } else {
                             for (detail, _) in self.pending_picks.drain(..) {
                                 state.image_cache.pop(&detail.modid);
                                 self.requested_images.remove(&detail.modid);
@@ -566,6 +604,7 @@ impl Screen {
                     }
                     Err(e) => {
                         error!("{e}");
+                        self.save_error = Some(e);
                     }
                 }
             }
@@ -669,15 +708,31 @@ impl Screen {
             self.instance.mods = original.mods.clone();
         }
     }
-    fn save_changes(
-        tab: Tab,
+    fn save_general(
+        instance: GruntInstance,
+        version_changed: bool,
+        config: Config,
+    ) -> impl Straw<(Tab, GruntInstance), InstallStatus, EditError> {
+        sipper(async move |mut progress| {
+            let instance = if version_changed {
+                install_instance_version(instance, config.installations_folder, &mut progress)
+                    .await?
+            } else {
+                instance
+            };
+            save_instance(instance.clone(), config.instances_folder).await?;
+            Ok((Tab::General, instance))
+        })
+    }
+
+    fn save_mods(
         mut merged: GruntInstance,
         original_mods: Vec<GameMod>,
         pending: Vec<(Box<ModDetail>, Release)>,
-        instance_dir: PathBuf,
         instances_folder: PathBuf,
     ) -> impl Straw<(Tab, GruntInstance), (i64, ModDownloadProgress), EditError> {
         sipper(async move |progress| {
+            let instance_dir = instances_folder.join(merged.id.to_string());
             let mod_folder = instance_dir.join("Mods");
             let logo_folder = instance_dir.join("Logos");
             let results: Vec<Result<GameMod, EditError>> = stream::iter(pending)
@@ -747,7 +802,7 @@ impl Screen {
                 }
             }
             save_instance(merged.clone(), instances_folder).await?;
-            Ok((tab, merged))
+            Ok((Tab::Mods, merged))
         })
     }
     fn obsolete_mod_files(original: &[GameMod], saved: &[GameMod]) -> Vec<PathBuf> {
@@ -801,5 +856,72 @@ impl Screen {
             }
         }
         output
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::instance::load_instances;
+
+    #[tokio::test]
+    async fn saving_a_version_keeps_the_previous_config_until_it_is_installed() {
+        let root =
+            std::env::temp_dir().join(format!("gruntlauncher edit {}", uuid::Uuid::new_v4()));
+        let config = Config::new(root.join("instances"), root.join("installations"));
+        let old_version = GameVersion::local(
+            semver::Version::new(1, 22, 7),
+            &config.installations_folder.join("1.22.7"),
+        );
+        let mut edited = GruntInstance {
+            id: uuid::Uuid::new_v4(),
+            name: "Version change".into(),
+            version: old_version.clone(),
+            mods: vec![],
+        };
+        save_instance(edited.clone(), config.instances_folder.clone())
+            .await
+            .unwrap();
+
+        let new_version = semver::Version::new(1, 22, 8);
+        let installation = config.installations_folder.join(new_version.to_string());
+        edited.version = GameVersion::local(new_version.clone(), &installation);
+        let error = Screen::save_general(edited.clone(), true, config.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            EditError::Instances(InstancesError::VersionInstall { .. })
+        ));
+        let persisted = load_instances(config.instances_folder.clone())
+            .await
+            .unwrap();
+        assert_eq!(persisted[0].version, old_version);
+
+        #[cfg(target_os = "macos")]
+        let executable = installation.join("Vintage Story.app/Vintagestory");
+        #[cfg(target_os = "linux")]
+        let executable = installation.join("run.sh");
+        #[cfg(target_os = "windows")]
+        let executable = installation.join("Vintagestory.exe");
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::write(executable, []).unwrap();
+
+        edited.version = GameVersion::remote(
+            new_version.clone(),
+            "game.tar.gz".into(),
+            "https://example.invalid/game.tar.gz".into(),
+            String::new(),
+        );
+        let (_, saved) = Screen::save_general(edited, true, config.clone())
+            .await
+            .unwrap();
+        let persisted = load_instances(config.instances_folder).await.unwrap();
+        assert_eq!(
+            saved.version,
+            GameVersion::local(new_version, &installation)
+        );
+        assert_eq!(persisted[0].version, saved.version);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

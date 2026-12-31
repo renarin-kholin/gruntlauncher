@@ -19,11 +19,14 @@ use crate::{
     assets::VSAPI_VERSIONS,
     core::version::{GameVersion, GameVersionSource, merge_versions},
     paths::{self, ProjectDirError},
-    services::{HTTP, game_mod::ModDownloadProgress},
+    services::{HTTP, game_mod::ModDownloadProgress, instance::has_launch_target},
 };
 
 #[cfg(target_os = "windows")]
 use crate::assets::VSWINREGKEY;
+
+const PENDING_INSTALL: &str = ".gruntlauncher-installing";
+static GAME_INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Deserialize, Debug)]
 struct VSAPIVersionURLsObject {
@@ -140,7 +143,13 @@ pub async fn load_local_versions(installations_path: PathBuf) -> Result<Vec<Game
         let version = version?;
         match semver::Version::from_str(&format!("{}", version.file_name().as_os_str().display())) {
             Ok(parsed_version) => {
-                let gameversion = GameVersion::local(parsed_version, &version.path());
+                let path = version.path();
+                if tokio::fs::try_exists(path.join(PENDING_INSTALL)).await?
+                    || !has_launch_target(&path).await
+                {
+                    continue;
+                }
+                let gameversion = GameVersion::local(parsed_version, &path);
 
                 gameversions.push(gameversion);
                 debug!("Found game version: {}", version.file_name().display());
@@ -235,6 +244,39 @@ pub enum InstallStatus {
     Failed(VersionsError),
 }
 
+pub async fn ensure_game_installed(
+    version: GameVersion,
+    installations_path: PathBuf,
+    progress: &mut sipper::Sender<InstallStatus>,
+) -> Result<PathBuf> {
+    if let GameVersionSource::Local(local) = version.source {
+        if has_launch_target(&local.path).await {
+            return Ok(local.path);
+        }
+        return Err(VersionsError::InstallerError(
+            "The selected local installation does not contain the game executable.".into(),
+        ));
+    }
+
+    // Instance creation and launch share the same download cache and installation paths.
+    let _install = GAME_INSTALL.lock().await;
+    let path = installations_path.join(version.version.to_string());
+    if !tokio::fs::try_exists(path.join(PENDING_INSTALL)).await? && has_launch_target(&path).await {
+        return Ok(path);
+    }
+
+    let archive = download_version(version.clone(), progress)
+        .await?
+        .ok_or(VersionsError::DownloadError)?;
+    let installed = install_game(version, archive, installations_path, progress).await?;
+    if !has_launch_target(&installed).await {
+        return Err(VersionsError::InstallerError(
+            "The installation does not contain the game executable.".into(),
+        ));
+    }
+    Ok(installed)
+}
+
 pub async fn download_version(
     gameversion: GameVersion,
     progress: &mut sipper::Sender<InstallStatus>,
@@ -254,9 +296,13 @@ pub async fn download_version(
             false
         };
         debug!("Verification result: {verified}");
-        if !verified && let Ok(mut temp_file) = tokio::fs::File::create(&temp_file_path).await {
-            //The file already exsits otherwise
-            let response = HTTP.get(&remote_game.url).send().await?;
+        if !verified {
+            let mut temp_file = tokio::fs::File::create(&temp_file_path).await?;
+            let response = HTTP
+                .get(&remote_game.url)
+                .send()
+                .await?
+                .error_for_status()?;
             let total = response
                 .content_length()
                 .ok_or(VersionsError::NoContentLength)?;
@@ -279,6 +325,7 @@ pub async fn download_version(
                     })
                     .await;
             }
+            temp_file.flush().await?;
             progress.send(InstallStatus::Verifying).await;
             if verify_download(remote_game.checksum.clone(), temp_file_path.clone()).await {
                 info!("Verified download");
@@ -327,22 +374,27 @@ pub async fn install_game(
     let install_path = versions_path.join(gameversion.version.to_string());
 
     tokio::fs::create_dir_all(&install_path).await?;
+    // An interrupted installer can leave an executable in an incomplete install.
+    let pending_install = install_path.join(PENDING_INSTALL);
+    tokio::fs::File::create(&pending_install).await?;
 
     progress.send(InstallStatus::Installing).await;
 
     #[cfg(target_os = "windows")]
-    return windows_install(
+    let installed = windows_install(
         gameversion,
         archive_path,
         versions_path,
         install_path,
         progress,
     )
-    .await;
+    .await?;
     #[cfg(target_os = "linux")]
-    return linux_install(archive_path, install_path).await;
+    let installed = linux_install(archive_path, install_path).await?;
     #[cfg(target_os = "macos")]
-    return macos_install(archive_path, install_path).await;
+    let installed = macos_install(archive_path, install_path).await?;
+    tokio::fs::remove_file(pending_install).await?;
+    Ok(installed)
 }
 #[cfg(target_os = "linux")]
 async fn linux_install(archive_path: PathBuf, install_path: PathBuf) -> Result<PathBuf> {
