@@ -7,10 +7,14 @@ use tokio_stream::wrappers::ReadDirStream;
 use tracing::{error, info};
 use uuid::Uuid;
 
-use crate::core::instance::GruntInstance;
+use crate::{
+    core::instance::GruntInstance,
+    services::version::{InstallStatus, VersionsError, ensure_game_installed},
+};
 
 mod launch;
 
+pub(super) use launch::has_launch_target;
 pub use launch::{launch_instance, patch_account_settings as patch_client_settings};
 
 #[derive(Error, Debug, Clone)]
@@ -36,6 +40,12 @@ pub enum InstancesError {
     #[error("The game version must be installed before launching this instance.")]
     VersionNotInstalled,
 
+    #[error("Could not install game version {version}: {source}")]
+    VersionInstall {
+        version: semver::Version,
+        source: VersionsError,
+    },
+
     #[error("Could not launch {executable}: {reason}")]
     LaunchError { executable: PathBuf, reason: String },
 
@@ -44,6 +54,21 @@ pub enum InstancesError {
 }
 
 pub type Result<T> = std::result::Result<T, InstancesError>;
+
+pub async fn install_instance_version(
+    mut instance: GruntInstance,
+    installations_path: PathBuf,
+    progress: &mut sipper::Sender<InstallStatus>,
+) -> Result<GruntInstance> {
+    let path = ensure_game_installed(instance.version.clone(), installations_path, progress)
+        .await
+        .map_err(|source| InstancesError::VersionInstall {
+            version: instance.version.version.clone(),
+            source,
+        })?;
+    instance.version = instance.version.to_local(&path);
+    Ok(instance)
+}
 
 impl From<std::io::Error> for InstancesError {
     fn from(value: std::io::Error) -> Self {
@@ -103,11 +128,19 @@ pub async fn add_instance(
 }
 
 pub async fn save_instance(instance: GruntInstance, instances_path: PathBuf) -> Result<()> {
+    let config = toml::to_string(&instance)?;
     let instance_path = instances_path.join(instance.id.to_string());
     tokio::fs::create_dir_all(&instance_path).await?;
-    let mut instance_config = tokio::fs::File::create(instance_path.join("instance.toml")).await?;
-    instance_config
-        .write_all((toml::to_string(&instance)?).as_bytes())
-        .await?;
+    let staged = instance_path.join(format!(".instance-{}.toml", Uuid::new_v4()));
+    // Leave the previous config intact if writing its replacement fails.
+    let result = async {
+        tokio::fs::write(&staged, config).await?;
+        tokio::fs::rename(&staged, instance_path.join("instance.toml")).await
+    }
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&staged).await;
+    }
+    result?;
     Ok(())
 }

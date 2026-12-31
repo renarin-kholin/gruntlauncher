@@ -146,6 +146,8 @@ impl GruntLauncher {
         match &self.overlay {
             None => base,
             Some(overlay) => {
+                let can_close =
+                    !matches!(overlay, Screen::EditInstance(screen) if screen.is_saving());
                 let panel = match overlay {
                     Screen::AddInstance(s) => s.view(&self.state).map(AddInstanceMessage),
                     Screen::EditInstance(s) => s.view(&self.state).map(EditInstanceMessage),
@@ -155,7 +157,7 @@ impl GruntLauncher {
                     base,
                     Some(panel),
                     Some(overlay.title()),
-                    Some(CloseScreen),
+                    can_close.then_some(CloseScreen),
                     false,
                 )
             }
@@ -267,7 +269,9 @@ impl GruntLauncher {
                 }
             }
             CloseScreen => {
-                self.overlay = None;
+                if !matches!(&self.overlay, Some(EditInstance(screen)) if screen.is_saving()) {
+                    self.overlay = None;
+                }
             }
             CloseDialog => {
                 if let Some(dialog) = self.state.dialog.take()

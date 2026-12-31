@@ -21,15 +21,14 @@ use crate::{
     core::{
         game_mod::GameMod,
         instance::GruntInstance,
-        version::{GameVersion, GameVersionSource, VersionCatalog},
+        version::{GameVersion, VersionCatalog},
     },
     services::{
         game_mod::{ModDetail, ModDownloadProgress, ModsError, Release, download_mod},
         image::{ImagesError, save_image},
         instance::{self, InstancesError},
         version::{
-            InstallStatus, VersionsError, download_version, install_game, load_versions,
-            refresh_versions,
+            InstallStatus, VersionsError, ensure_game_installed, load_versions, refresh_versions,
         },
     },
     ui::{
@@ -610,18 +609,7 @@ impl Screen {
         instances_dir: PathBuf,
     ) -> impl Straw<(PathBuf, Vec<GameMod>), InstallStatus, InstallError> {
         sipper(async move |mut progress| {
-            let install_path = if let GameVersionSource::Local(local_game) = version.source {
-                local_game.path
-            } else {
-                let archive_path = download_version(version.clone(), &mut progress).await?;
-                install_game(
-                    version,
-                    archive_path.ok_or(VersionsError::DownloadError)?,
-                    install_dir,
-                    &mut progress,
-                )
-                .await?
-            };
+            let install_path = ensure_game_installed(version, install_dir, &mut progress).await?;
             let instance_dir = instances_dir.join(id.to_string());
             let mod_folder = instance_dir.join("Mods");
             let logo_folder = instance_dir.join("Logos");
